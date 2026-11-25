@@ -674,7 +674,13 @@ comma_style <- createStyle(numFmt = "#,##0")
 wb <- createWorkbook()
 iwalk(sheets, \(df, sheet) {
   addWorksheet(wb, sheet)
-  writeData(wb, sheet, df, headerStyle = header_style)
+  # Format the review sheet as a table, unless it's empty since Excel can't
+  # render a table with no rows
+  if (sheet == "review" && nrow(df) > 0) {
+    writeDataTable(wb, sheet, df, tableStyle = "TableStyleMedium2")
+  } else {
+    writeData(wb, sheet, df, headerStyle = header_style)
+  }
   if (sheet %in% names(comma_col)) {
     addStyle(
       wb, sheet, comma_style,
