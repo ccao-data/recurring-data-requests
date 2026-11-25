@@ -110,8 +110,9 @@ KEY_FIELDS <- list(
 # Column names for the review sheet, which our stakeholders use to resolve
 # discrepancies between ias and MyDec.
 REVIEW_COLUMNS <- c(
-  "Doc. No.", "PIN", "Issue Type", "Changed Field", "ias Value",
-  "MyDec Value", "PIN Status", "MyDec PIN count", "ias PIN count"
+  "Doc. No.", "Sale Date", "Recording Date", "PIN", "Issue Type",
+  "Changed Field", "ias Value", "MyDec Value", "PIN Status",
+  "MyDec PIN count", "ias PIN count"
 )
 
 # Base URL for the Clerk's document search page, indexed by PIN. We use this
@@ -301,8 +302,22 @@ if (COMPARE_EXISTING_IAS_SALES) {
       mydec_pin_count, ias_pin_count
     )
 
+  # Sale date (field 18) and recording date (field 3) for each doc, taken from
+  # its S record, to help the reviewer find the sale
+  doc_dates <- sales %>%
+    filter(type == "S", doc %in% ias_sales$doc) %>%
+    transmute(
+      doc,
+      sale_date = as.Date(str_split_i(all_data, fixed("|"), 18), "%m%d%Y"),
+      recording_date = as.Date(str_split_i(all_data, fixed("|"), 3), "%m%d%Y")
+    ) %>%
+    group_by(doc) %>%
+    slice(1) %>%
+    ungroup()
+
   # Consolidate a dataframe containing all docs that need review
   review <- bind_rows(changed_fields, new_pins) %>%
+    left_join(doc_dates, by = "doc") %>%
     mutate(
       issue_order = if_else(issue_type == "Changed field", 1L, 2L),
       status_order = match(
@@ -312,6 +327,8 @@ if (COMPARE_EXISTING_IAS_SALES) {
     arrange(doc_raw, issue_order, status_order, pin, changed_field) %>%
     transmute(
       `Doc. No.` = doc_raw,
+      `Sale Date` = sale_date,
+      `Recording Date` = recording_date,
       PIN = pin,
       `Issue Type` = issue_type,
       `Changed Field` = changed_field,
@@ -678,8 +695,25 @@ writeData(
 # Metric value column needs to be a touch wider to show integers properly
 setColWidths(wb, "summary", cols = 2, widths = 7)
 
-# Link each PIN on the review sheet to the Clerk's document search for the PIN
+# Format the review sheet, if one exists
 if (!is.null(review) && nrow(review) > 0) {
+  # Use fixed widths for some columns so the sheet is consistent between runs
+  setColWidths(
+    wb, "review",
+    cols = match(
+      c("Sale Date", "Recording Date", "PIN", "Issue Type", "MyDec Value"),
+      names(review)
+    ),
+    widths = c(14.00, 14.00, 14.33, 12.44, 12.44)
+  )
+  # Format dates
+  addStyle(
+    wb, "review", createStyle(numFmt = "yyyy-mm-dd"),
+    rows = seq_len(nrow(review)) + 1,
+    cols = match(c("Sale Date", "Recording Date"), names(review)),
+    gridExpand = TRUE, stack = TRUE
+  )
+  # Format links
   writeFormula(
     wb, "review",
     x = glue('HYPERLINK("{CLERK_PIN_URL}{review$PIN}", "{review$PIN}")'),

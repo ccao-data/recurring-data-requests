@@ -110,7 +110,8 @@ of the run:
     field, with the iasWorld table, column, and max length, along with notes
     explaining expected truncations
   - `review`: Sales already in iasWorld that the sale ingest manager should
-    check, with one row per issue, grouped by document number. The PIN links to
+    check, with one row per issue, grouped by document number, along with the
+    sale and recording dates. The PIN links to
     the Clerk's document search. Only present if the
     `COMPARE_EXISTING_IAS_SALES` flag is enabled. Issue types are:
     - `Changed field`: One row per field (sale price, deed type, or sale date)
