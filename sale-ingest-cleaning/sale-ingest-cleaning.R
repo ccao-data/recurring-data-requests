@@ -262,13 +262,16 @@ if (COMPARE_EXISTING_IAS_SALES) {
     slice(1) %>%
     ungroup() %>%
     mutate(in_mydec = TRUE)
+
   ias_pins <- ias_sales %>%
     distinct(doc, pin) %>%
     mutate(in_ias = TRUE)
+
   new_pin_docs <- mydec_pins %>%
     anti_join(ias_pins, by = c("doc", "pin")) %>%
     distinct(doc) %>%
     pull(doc)
+
   # Map each normalized doc to one raw doc number as IDOR wrote it, to display
   # on the review sheet. We need this because ias-only PINs have no raw doc
   # number, and slice(1) picks one form if MyDec has several (e.g. 123 / 123D).
@@ -277,6 +280,7 @@ if (COMPARE_EXISTING_IAS_SALES) {
     group_by(doc) %>%
     slice(1) %>%
     ungroup()
+
   new_pins <- full_join(mydec_pins, ias_pins, by = c("doc", "pin")) %>%
     filter(doc %in% new_pin_docs) %>%
     mutate(
