@@ -10,7 +10,8 @@ service for upload to iasWorld. The script:
    defined at the top of the script). Records already in iasWorld are dropped,
    except `S` records whose sale price, deed type, or sale date differ from
    iasWorld, which are kept and flagged for review. Records with a PIN that
-   isn't in iasWorld yet are also kept and flagged
+   isn't in iasWorld yet are also kept. Documents that have a PIN in iasWorld
+   that MyDec doesn't are flagged for review too
 4. Truncates `VARCHAR` fields in `S` records to the maximum length of the
    iasWorld column they map to, so they don't cause errors during upload
    (`A` records aren't changed)
@@ -105,7 +106,7 @@ of the run:
   - `summary`: Record counts at each step (e.g. input lines, non-`S`/`A` lines
     dropped, duplicates removed, records already in iasWorld, etc.), broken out
     by `S` and `A` record type, plus counts of truncated records and fields and
-    of document numbers that are new, unchanged, changed, or have a new PIN
+    of document numbers that are new, unchanged, changed, or have a stale PIN
   - `truncation`: The number of `S` records that were truncated for each IDOR
     field, with the iasWorld table, column, and max length, along with notes
     explaining expected truncations
@@ -118,11 +119,13 @@ of the run:
       that differs, showing the iasWorld value next to the MyDec value. Since
       these fields are only present on `S` records, this row will only show the
       primary PIN for any multi-PIN sales
-    - `New PIN`: The document is in iasWorld but MyDec has a PIN that iasWorld
-      doesn't. One row for every PIN on the document, with a `PIN Status` of
-      `MyDec only` (check that the PIN belongs to the sale), `ias only` (check
-      whether the PIN should be deleted from the sale in iasWorld), or
-      `Both MyDec and ias` (for reference only)
+    - `Stale PIN in ias`: The document is in iasWorld, but iasWorld has a PIN
+      that MyDec doesn't. One row for every PIN on the document, with a `PIN
+      Status` of `ias only` (check whether the PIN should be deleted from the
+      sale in iasWorld; this is the only status that requires review),
+      `MyDec only` (a new PIN that will be uploaded; for reference only), or
+      `MyDec and ias` (for reference only). Documents that only have new PINs
+      are uploaded without being listed
 
 The script also prints the summary and truncation tables to the console, along
 with a check confirming that no `A` records changed.

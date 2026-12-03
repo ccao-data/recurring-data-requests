@@ -23,7 +23,7 @@ suppressPackageStartupMessages({
 })
 
 # Whether to compare records to those already in iasworld, dropping unchanged
-# records and flagging edited records and new PINs for review
+# records and flagging edited records and stale PINs for review
 COMPARE_EXISTING_IAS_SALES <- TRUE
 
 # Metadata files to help us truncate fields properly
@@ -135,8 +135,8 @@ normalize_pin <- \(x) str_remove_all(x, "[^0-9]")
 # Records whose document number and PIN are already in ias are dropped, unless
 # they are S records whose key fields (sale price, deed type, sale date) differ
 # from ias, which IDOR has presumably edited. Records with a PIN that isn't in
-# ias are kept. Documents with either kind of issue are listed in a review
-# sheet for the sale ingest manager.
+# ias are kept. Documents with changed key fields, or with a PIN in ias that
+# isn't in MyDec, are listed in a review sheet for the sale ingest manager.
 n_ias_excluded <- c(total = 0L, S = 0L, A = 0L)
 review <- NULL
 doc_counts <- NULL
@@ -253,8 +253,11 @@ if (COMPARE_EXISTING_IAS_SALES) {
   }
 
   # PINs on each doc according to MyDec (S and A records) and ias. A doc has a
-  # new PIN if MyDec has a PIN for it that ias doesn't. We list every PIN on
-  # those docs so that a reviewer can see the full picture.
+  # new PIN if MyDec has a PIN for it that ias doesn't, and has a stale PIN if
+  # ias has a PIN for it that MyDec doesn't. Only stale PINs need review, since
+  # they may need to be deleted from the sale in ias, whereas new PINs are
+  # uploaded as-is. We list every PIN on docs with a stale PIN so that a
+  # reviewer can see the full picture.
   mydec_pins <- sales %>%
     filter(doc %in% ias_sales$doc) %>%
     distinct(doc, doc_raw, pin) %>%
@@ -272,6 +275,12 @@ if (COMPARE_EXISTING_IAS_SALES) {
     distinct(doc) %>%
     pull(doc)
 
+  stale_pin_docs <- ias_pins %>%
+    filter(doc %in% mydec_pins$doc) %>%
+    anti_join(mydec_pins, by = c("doc", "pin")) %>%
+    distinct(doc) %>%
+    pull(doc)
+
   # Map each normalized doc to one raw doc number as IDOR wrote it, to display
   # on the review sheet. We need this because ias-only PINs have no raw doc
   # number, and slice(1) picks one form if MyDec has several (e.g. 123 / 123D).
@@ -281,13 +290,13 @@ if (COMPARE_EXISTING_IAS_SALES) {
     slice(1) %>%
     ungroup()
 
-  new_pins <- full_join(mydec_pins, ias_pins, by = c("doc", "pin")) %>%
-    filter(doc %in% new_pin_docs) %>%
+  stale_pins <- full_join(mydec_pins, ias_pins, by = c("doc", "pin")) %>%
+    filter(doc %in% stale_pin_docs) %>%
     mutate(
       in_mydec = coalesce(in_mydec, FALSE),
       in_ias = coalesce(in_ias, FALSE),
       pin_status = case_when(
-        in_mydec & in_ias ~ "Both MyDec and ias",
+        in_mydec & in_ias ~ "MyDec and ias",
         in_mydec ~ "MyDec only",
         TRUE ~ "ias only"
       )
@@ -300,7 +309,7 @@ if (COMPARE_EXISTING_IAS_SALES) {
     ungroup() %>%
     select(-doc_raw) %>%
     left_join(doc_names, by = "doc") %>%
-    mutate(issue_type = "New PIN") %>%
+    mutate(issue_type = "Stale PIN in ias") %>%
     select(
       doc, doc_raw, pin, issue_type, pin_status,
       mydec_pin_count, ias_pin_count
@@ -320,12 +329,12 @@ if (COMPARE_EXISTING_IAS_SALES) {
     ungroup()
 
   # Consolidate a dataframe containing all docs that need review
-  review <- bind_rows(changed_fields, new_pins) %>%
+  review <- bind_rows(changed_fields, stale_pins) %>%
     left_join(doc_dates, by = "doc") %>%
     mutate(
       issue_order = if_else(issue_type == "Changed field", 1L, 2L),
       status_order = match(
-        pin_status, c("MyDec only", "ias only", "Both MyDec and ias")
+        pin_status, c("MyDec only", "ias only", "MyDec and ias")
       )
     ) %>%
     arrange(doc_raw, issue_order, status_order, pin, changed_field) %>%
@@ -344,17 +353,17 @@ if (COMPARE_EXISTING_IAS_SALES) {
     )
   stopifnot(identical(names(review), REVIEW_COLUMNS))
 
-  # Count docs by result. A doc can be both changed and have a new PIN, but
-  # every other combination is mutually exclusive.
+  # Count docs by result. A doc can have more than one of the changed field,
+  # new PIN, and stale PIN results, so those counts can overlap.
   all_docs <- unique(sales$doc)
   changed_docs <- unique(changed_fields$doc)
   doc_counts <- c(
     new = sum(!all_docs %in% ias_sales$doc),
     changed = length(changed_docs),
-    new_pin = length(new_pin_docs),
+    stale_pin = length(stale_pin_docs),
     unchanged = sum(
       all_docs %in% ias_sales$doc &
-        !all_docs %in% c(changed_docs, new_pin_docs)
+        !all_docs %in% c(changed_docs, new_pin_docs, stale_pin_docs)
     )
   )
 
@@ -616,7 +625,7 @@ cat("\n")
 print(as.data.frame(truncation_report), row.names = FALSE)
 
 # Summarize the comparison to iasWorld, counting by document number. A doc can
-# be both changed and have a new PIN, so these counts can overlap.
+# be both changed and have a stale PIN, so these counts can overlap.
 if (!is.null(review)) {
   review_summary_rows <- tibble(
     metric = c(
@@ -624,12 +633,12 @@ if (!is.null(review)) {
       "Doc numbers in input: New",
       "Doc numbers in input: Unchanged",
       "Doc numbers in input: Changed field",
-      "Doc numbers in input: New PIN",
-      "Rows on review sheet"
+      "Doc numbers in input: Stale PIN in ias",
+      "Rows in review sheet"
     ),
     value = c("", as.character(c(
       doc_counts[["new"]], doc_counts[["unchanged"]],
-      doc_counts[["changed"]], doc_counts[["new_pin"]], nrow(review)
+      doc_counts[["changed"]], doc_counts[["stale_pin"]], nrow(review)
     )))
   )
   summary_rows <- bind_rows(summary_rows, review_summary_rows)
