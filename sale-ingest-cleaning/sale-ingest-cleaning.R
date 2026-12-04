@@ -9,25 +9,44 @@
 # Expects to find metadata files in `metadata/`, but these files are not kept
 # under version control since they represent draft work. Before you run the
 # script, copy over those files from the corresponding O Drive location.
-library(DBI)
-library(dplyr)
-library(glue)
-library(openxlsx)
-library(purrr)
-library(readr)
-library(stringr)
-library(noctua)
-library(tibble)
-library(tidyr)
+#
+# Suppress package warnings during import to keep the console clean, since we
+# print summary stats about sales to the console
+suppressPackageStartupMessages({
+  library(DBI)
+  library(dplyr)
+  library(glue)
+  library(openxlsx)
+  library(purrr)
+  library(readr)
+  library(stringr)
+  library(noctua)
+  library(tibble)
+  library(tidyr)
+})
 
-# Whether to drop records already present in iasworld
-EXCLUDE_EXISTING_IAS_SALES <- TRUE
+# Whether to compare records to those already in iasworld, dropping unchanged
+# records and flagging edited records and stale PINs for review
+COMPARE_EXISTING_IAS_SALES <- TRUE
 
 # Metadata files to help us truncate fields properly
 CV_LENGTH_FILE <- file.path("metadata", "cv_length.csv")
 IDOR_TO_IASWORLD_FIELD_MAPPING_FILE <- file.path(
   "metadata",
   "idor_to_iasworld_field_mapping.xlsx"
+)
+
+# IDOR deed type codes (S record field 19), the matching iasWorld `instrtyp`
+# codes, and a label for the review sheet. We use these values when
+# `COMPARE_EXISTING_IAS_SALES` is enabled to check whether deed types have
+# changed for existing sales in ias
+DEED_TYPES <- tibble(
+  mydec = c("W", "T", "Q", "E", "O", "B"),
+  ias = c("01", "02", "03", "04", "05", "06"),
+  label = c(
+    "Warranty", "Trustee", "Quit claim", "Executor", "Other",
+    "Beneficial interest"
+  )
 )
 
 # Fail fast if any metadata files are missing
@@ -54,20 +73,86 @@ sales <- list.files(
   filter(substr(all_data, 1, 1) %in% c("S", "A")) %>%
   distinct()
 
-# Optionally exclude records already in ias. We match both S and A records to
-# ias sales on document number (IDOR field 4) and PIN (IDOR field 14 for S
-# records, field 6 for A records). Matching on PIN rather than excluding whole
-# document numbers matters because an earlier upload may have been cut off
-# partway through a multi-PIN sale, so only some of its PINs may have made it
-# in.
+# Key fields that we compare between MyDec and ias to detect edits to existing
+# sales. `ias_col` and `mydec_col` name the columns of the normalized ias and
+# MyDec data frames built below, and `format` renders a value for the review
+# sheet.
+format_price <- \(x) {
+  ifelse(
+    is.na(x),
+    "",
+    paste0(
+      "$",
+      format(
+        x,
+        big.mark = ",", scientific = FALSE, trim = TRUE
+      )
+    )
+  )
+}
+format_deed <- \(x) {
+  label <- DEED_TYPES$label[match(x, DEED_TYPES$ias)]
+  ifelse(is.na(label), as.character(x), label)
+}
+format_date <- \(x) as.character(x)
+KEY_FIELDS <- list(
+  list(
+    name = "Sale price", ias_col = "price", mydec_col = "price",
+    format = format_price
+  ),
+  list(
+    name = "Deed type", ias_col = "instrtyp", mydec_col = "instrtyp",
+    format = format_deed
+  ),
+  list(
+    name = "Sale date", ias_col = "saledt", mydec_col = "saledt",
+    format = format_date
+  )
+)
+
+# Column names for the review sheet, which our stakeholders use to resolve
+# discrepancies between ias and MyDec.
+REVIEW_COLUMNS <- c(
+  "Doc. No.", "Sale Date", "Recording Date", "PIN", "Issue Type",
+  "Changed Field", "ias Value", "MyDec Value", "PIN Status",
+  "MyDec PIN count", "ias PIN count"
+)
+
+# Base URL for the Clerk's document search page, indexed by PIN. We use this
+# in the review sheet to help our sale ingest manager find raw deeds.
+CLERK_PIN_URL <- "https://crs.cookcountyclerkil.gov/Search/ResultByPin?id1="
+
+# Doc numbers that have trailing "D" characters should match, regardless of
+# whether the trailing "D" is present on one side. This is a data discrepancy
+# that we've noticed in the past.
+normalize_doc <- \(x) str_remove(toupper(trimws(x)), "D+$")
+normalize_pin <- \(x) str_remove_all(x, "[^0-9]")
+
+# Optionally compare the MyDec records to sales already in ias. We match both S
+# and A records to ias sales on document number (IDOR field 4) and PIN (IDOR
+# field 14 for S records, field 6 for A records). Matching on PIN rather than
+# excluding whole document numbers matters because an earlier upload may have
+# been cut off partway through a multi-PIN sale, so only some of its PINs may
+# have made it in.
+#
+# Records whose document number and PIN are already in ias are dropped, unless
+# they are S records whose key fields (sale price, deed type, sale date) differ
+# from ias, which IDOR has presumably edited. Records with a PIN that isn't in
+# ias are kept. Documents with changed key fields, or with a PIN in ias that
+# isn't in MyDec, are listed in a review sheet for the sale ingest manager.
 n_ias_excluded <- c(total = 0L, S = 0L, A = 0L)
-if (EXCLUDE_EXISTING_IAS_SALES) {
+review <- NULL
+doc_counts <- NULL
+if (COMPARE_EXISTING_IAS_SALES) {
   conn <- dbConnect(noctua::athena(), rstudio_conn_tab = FALSE)
-  existing_doc_pins <- dbGetQuery(
+  ias_sales <- dbGetQuery(
     conn,
     "SELECT DISTINCT
       instruno,
-      parid
+      parid,
+      price,
+      instrtyp,
+      saledt
     FROM iasworld.sales
     WHERE cur = 'Y'
       AND deactivat IS NULL
@@ -75,34 +160,221 @@ if (EXCLUDE_EXISTING_IAS_SALES) {
       AND parid IS NOT NULL"
   ) %>%
     transmute(
-      key = paste(
-        # Doc numbers that have trailing "D" characters should match, regardless
-        # of whether the trailing "D" is present on one side
-        str_remove(toupper(trimws(instruno)), "D+$"),
-        str_remove_all(parid, "[^0-9]")
-      )
+      doc = normalize_doc(instruno),
+      pin = normalize_pin(parid),
+      key = paste(doc, pin),
+      # Coalesce missing prices to 0. We do this on the MyDec side as well,
+      # since missing prices are inconsistently notated in both data sources.
+      price = coalesce(as.numeric(price), 0),
+      instrtyp = na_if(trimws(instrtyp), ""),
+      saledt = as.Date(substr(as.character(saledt), 1, 10))
     ) %>%
     distinct()
   dbDisconnect(conn)
+  existing_doc_pins <- distinct(ias_sales, key)
 
+  # Record row counts before we filter, for our summary report
   n_before <- nrow(sales)
   type_before <- table(factor(substr(sales$all_data, 1, 1), c("S", "A")))
+
+  # Extract columns that are necessary for comparison from the pipe-delimited
+  # MyDec ingest file
   sales <- sales %>%
     mutate(
       type = substr(all_data, 1, 1),
-      pin = if_else(
+      doc_raw = trimws(str_split_i(all_data, fixed("|"), 4)),
+      doc = normalize_doc(doc_raw),
+      pin = normalize_pin(if_else(
         type == "S",
         str_split_i(all_data, fixed("|"), 14),
         str_split_i(all_data, fixed("|"), 6)
+      )),
+      key = paste(doc, pin)
+    )
+
+  # Only keep the ias sales that share a document number with MyDec, which
+  # makes the row-wise comparisons below much cheaper
+  ias_sales <- filter(ias_sales, doc %in% sales$doc)
+  ias_by_doc <- split(ias_sales, ias_sales$doc)
+
+  # Extract key fields for each MyDec S record, normalized to match the ias
+  # columns
+  mydec_s <- sales %>%
+    filter(type == "S", doc %in% ias_sales$doc) %>%
+    transmute(
+      doc, doc_raw, pin, key,
+      price = coalesce(
+        str_split_i(all_data, fixed("|"), 62) %>%
+          as.numeric(),
+        0
       ),
-      key = paste(
-        str_remove(
-          toupper(trimws(str_split_i(all_data, fixed("|"), 4))),
-          "D+$"
-        ),
-        str_remove_all(pin, "[^0-9]")
-      ),
-      exclude = key %in% existing_doc_pins$key
+      instrtyp = {
+        code <- na_if(
+          str_split_i(all_data, fixed("|"), 19) %>%
+            toupper() %>%
+            trimws(),
+          ""
+        )
+        coalesce(DEED_TYPES$ias[match(code, DEED_TYPES$mydec)], code)
+      },
+      saledt = as.Date(str_split_i(all_data, fixed("|"), 18), "%m%d%Y")
+    ) %>%
+    distinct()
+
+  # Compare each S record to the ias rows for the same doc and PIN, falling
+  # back to every ias row for the doc if the PIN isn't in ias yet since the key
+  # fields describe the sale as a whole. We count a field as being changed if
+  # none of those ias rows have the MyDec value.
+  changed_fields <- pmap(mydec_s, function(doc, doc_raw, pin, key, ...) {
+    mydec_row <- list(...)
+    ias_rows <- ias_by_doc[[doc]]
+    if (any(ias_rows$key == key)) ias_rows <- ias_rows[ias_rows$key == key, ]
+    map(KEY_FIELDS, function(field) {
+      mydec_value <- mydec_row[[field$mydec_col]]
+      ias_values <- ias_rows[[field$ias_col]]
+      if (mydec_value %in% ias_values) {
+        return(NULL)
+      }
+      tibble(
+        doc, doc_raw, pin, key,
+        issue_type = "Changed field",
+        changed_field = field$name,
+        ias_value = paste(unique(field$format(ias_values)), collapse = "; "),
+        mydec_value = field$format(mydec_value)
+      )
+    }) %>%
+      bind_rows()
+  }) %>%
+    bind_rows()
+  if (nrow(changed_fields) == 0) {
+    changed_fields <- tibble(
+      doc = character(), doc_raw = character(), pin = character(),
+      key = character(), issue_type = character(),
+      changed_field = character(), ias_value = character(),
+      mydec_value = character()
+    )
+  }
+
+  # PINs on each doc according to MyDec (S and A records) and ias. A doc has a
+  # new PIN if MyDec has a PIN for it that ias doesn't, and has a stale PIN if
+  # ias has a PIN for it that MyDec doesn't. Only stale PINs need review, since
+  # they may need to be deleted from the sale in ias, whereas new PINs are
+  # uploaded as-is. We list every PIN on docs with a stale PIN so that a
+  # reviewer can see the full picture.
+  mydec_pins <- sales %>%
+    filter(doc %in% ias_sales$doc) %>%
+    distinct(doc, doc_raw, pin) %>%
+    group_by(doc, pin) %>%
+    slice(1) %>%
+    ungroup() %>%
+    mutate(in_mydec = TRUE)
+
+  ias_pins <- ias_sales %>%
+    distinct(doc, pin) %>%
+    mutate(in_ias = TRUE)
+
+  new_pin_docs <- mydec_pins %>%
+    anti_join(ias_pins, by = c("doc", "pin")) %>%
+    distinct(doc) %>%
+    pull(doc)
+
+  stale_pin_docs <- ias_pins %>%
+    filter(doc %in% mydec_pins$doc) %>%
+    anti_join(mydec_pins, by = c("doc", "pin")) %>%
+    distinct(doc) %>%
+    pull(doc)
+
+  # Map each normalized doc to one raw doc number as IDOR wrote it, to display
+  # on the review sheet. We need this because ias-only PINs have no raw doc
+  # number, and slice(1) picks one form if MyDec has several (e.g. 123 / 123D).
+  doc_names <- mydec_pins %>%
+    distinct(doc, doc_raw) %>%
+    group_by(doc) %>%
+    slice(1) %>%
+    ungroup()
+
+  stale_pins <- full_join(mydec_pins, ias_pins, by = c("doc", "pin")) %>%
+    filter(doc %in% stale_pin_docs) %>%
+    mutate(
+      in_mydec = coalesce(in_mydec, FALSE),
+      in_ias = coalesce(in_ias, FALSE),
+      pin_status = case_when(
+        in_mydec & in_ias ~ "MyDec and ias",
+        in_mydec ~ "MyDec only",
+        TRUE ~ "ias only"
+      )
+    ) %>%
+    group_by(doc) %>%
+    mutate(
+      mydec_pin_count = sum(in_mydec),
+      ias_pin_count = sum(in_ias)
+    ) %>%
+    ungroup() %>%
+    select(-doc_raw) %>%
+    left_join(doc_names, by = "doc") %>%
+    mutate(issue_type = "Stale PIN in ias") %>%
+    select(
+      doc, doc_raw, pin, issue_type, pin_status,
+      mydec_pin_count, ias_pin_count
+    )
+
+  # Sale date (field 18) and recording date (field 3) for each doc, taken from
+  # its S record, to help the reviewer find the sale
+  doc_dates <- sales %>%
+    filter(type == "S", doc %in% ias_sales$doc) %>%
+    transmute(
+      doc,
+      sale_date = as.Date(str_split_i(all_data, fixed("|"), 18), "%m%d%Y"),
+      recording_date = as.Date(str_split_i(all_data, fixed("|"), 3), "%m%d%Y")
+    ) %>%
+    group_by(doc) %>%
+    slice(1) %>%
+    ungroup()
+
+  # Consolidate a dataframe containing all docs that need review
+  review <- bind_rows(changed_fields, stale_pins) %>%
+    left_join(doc_dates, by = "doc") %>%
+    mutate(
+      issue_order = if_else(issue_type == "Changed field", 1L, 2L),
+      status_order = match(
+        pin_status, c("MyDec only", "ias only", "MyDec and ias")
+      )
+    ) %>%
+    arrange(doc_raw, issue_order, status_order, pin, changed_field) %>%
+    transmute(
+      `Doc. No.` = doc_raw,
+      `Sale Date` = sale_date,
+      `Recording Date` = recording_date,
+      PIN = pin,
+      `Issue Type` = issue_type,
+      `Changed Field` = changed_field,
+      `ias Value` = ias_value,
+      `MyDec Value` = mydec_value,
+      `PIN Status` = pin_status,
+      `MyDec PIN count` = mydec_pin_count,
+      `ias PIN count` = ias_pin_count
+    )
+  stopifnot(identical(names(review), REVIEW_COLUMNS))
+
+  # Count docs by result. A doc can have more than one of the changed field,
+  # new PIN, and stale PIN results, so those counts can overlap.
+  all_docs <- unique(sales$doc)
+  changed_docs <- unique(changed_fields$doc)
+  doc_counts <- c(
+    new = sum(!all_docs %in% ias_sales$doc),
+    changed = length(changed_docs),
+    stale_pin = length(stale_pin_docs),
+    unchanged = sum(
+      all_docs %in% ias_sales$doc &
+        !all_docs %in% c(changed_docs, new_pin_docs, stale_pin_docs)
+    )
+  )
+
+  # Drop records already in ias, but keep S records with changed key fields.
+  sales <- sales %>%
+    mutate(
+      exclude = key %in% existing_doc_pins$key &
+        !(type == "S" & key %in% changed_fields$key)
     )
   excluded_s <- sales %>%
     filter(exclude, type == "S") %>%
@@ -114,6 +386,8 @@ if (EXCLUDE_EXISTING_IAS_SALES) {
     filter(!exclude) %>%
     select(all_data)
 
+  # Count the number of each record type that remains after filtering, so that
+  # we can include it in the summary report
   type_after <- table(factor(substr(sales$all_data, 1, 1), c("S", "A")))
   n_ias_excluded <- c(
     total = n_before - nrow(sales),
@@ -353,6 +627,35 @@ cat(
 cat("\n")
 print(as.data.frame(truncation_report), row.names = FALSE)
 
+# Summarize the comparison to iasWorld, counting by document number. A doc can
+# be both changed and have a stale PIN, so these counts can overlap.
+if (!is.null(review)) {
+  review_summary_rows <- tibble(
+    metric = c(
+      "",
+      "Doc numbers in input: New",
+      "Doc numbers in input: Unchanged",
+      "Doc numbers in input: Changed field",
+      "Doc numbers in input: Stale PIN in ias",
+      "Rows in review sheet"
+    ),
+    value = c("", as.character(c(
+      doc_counts[["new"]], doc_counts[["unchanged"]],
+      doc_counts[["changed"]], doc_counts[["stale_pin"]], nrow(review)
+    )))
+  )
+  summary_rows <- bind_rows(summary_rows, review_summary_rows)
+  cat("\n")
+  cat(
+    sprintf(
+      "%-40s %s\n",
+      review_summary_rows$metric[-1],
+      review_summary_rows$value[-1]
+    ),
+    sep = ""
+  )
+}
+
 # Write the summary and truncation counts (with caveats beside them) to sheets
 report_file <- file.path(
   "output",
@@ -377,6 +680,9 @@ sheets <- list(
   summary = mutate(summary_rows, value = as.integer(value)),
   truncation = truncation_report
 )
+if (!is.null(review)) {
+  sheets$review <- review
+}
 comma_col <- c(summary = "value", truncation = "records_truncated")
 header_style <- createStyle(textDecoration = "bold")
 comma_style <- createStyle(numFmt = "#,##0")
@@ -384,7 +690,13 @@ comma_style <- createStyle(numFmt = "#,##0")
 wb <- createWorkbook()
 iwalk(sheets, \(df, sheet) {
   addWorksheet(wb, sheet)
-  writeData(wb, sheet, df, headerStyle = header_style)
+  # Format the review sheet as a table, unless it's empty since Excel can't
+  # render a table with no rows
+  if (sheet == "review" && nrow(df) > 0) {
+    writeDataTable(wb, sheet, df, tableStyle = "TableStyleMedium2")
+  } else {
+    writeData(wb, sheet, df, headerStyle = header_style)
+  }
   if (sheet %in% names(comma_col)) {
     addStyle(
       wb, sheet, comma_style,
@@ -404,6 +716,39 @@ writeData(
 
 # Metric value column needs to be a touch wider to show integers properly
 setColWidths(wb, "summary", cols = 2, widths = 7)
+
+# Format the review sheet, if one exists
+if (!is.null(review) && nrow(review) > 0) {
+  # Use fixed widths for some columns so the sheet is consistent between runs
+  setColWidths(
+    wb, "review",
+    cols = match(
+      c("Sale Date", "Recording Date", "PIN", "Issue Type", "MyDec Value"),
+      names(review)
+    ),
+    widths = c(14.00, 14.00, 14.33, 12.44, 12.44)
+  )
+  # Format dates
+  addStyle(
+    wb, "review", createStyle(numFmt = "yyyy-mm-dd"),
+    rows = seq_len(nrow(review)) + 1,
+    cols = match(c("Sale Date", "Recording Date"), names(review)),
+    gridExpand = TRUE, stack = TRUE
+  )
+  # Format links
+  writeFormula(
+    wb, "review",
+    x = glue('HYPERLINK("{CLERK_PIN_URL}{review$PIN}", "{review$PIN}")'),
+    startCol = match("PIN", names(review)),
+    startRow = 2
+  )
+  addStyle(
+    wb, "review",
+    createStyle(fontColour = "#0563C1", textDecoration = "underline"),
+    rows = seq_len(nrow(review)) + 1, cols = match("PIN", names(review)),
+    stack = TRUE
+  )
+}
 
 saveWorkbook(wb, report_file, overwrite = TRUE)
 cat("\nWrote", report_file, "\n")
