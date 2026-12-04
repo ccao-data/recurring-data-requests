@@ -9,6 +9,9 @@
 # Expects to find metadata files in `metadata/`, but these files are not kept
 # under version control since they represent draft work. Before you run the
 # script, copy over those files from the corresponding O Drive location.
+#
+# Suppress package warnings during import to keep the console clean, since we
+# print summary stats about sales to the console
 suppressPackageStartupMessages({
   library(DBI)
   library(dplyr)

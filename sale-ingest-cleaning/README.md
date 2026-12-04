@@ -112,19 +112,19 @@ of the run:
     explaining expected truncations
   - `review`: Sales already in iasWorld that the sale ingest manager should
     check, with one row per issue, grouped by document number, along with the
-    sale and recording dates. The PIN links to
-    the Clerk's document search. Only present if the
-    `COMPARE_EXISTING_IAS_SALES` flag is enabled. Issue types are:
+    sale and recording dates. The PIN links to the Clerk's document search.
+    Only present if the `COMPARE_EXISTING_IAS_SALES` flag is enabled.
+    Issue types are:
     - `Changed field`: One row per field (sale price, deed type, or sale date)
       that differs, showing the iasWorld value next to the MyDec value. Since
       these fields are only present on `S` records, this row will only show the
       primary PIN for any multi-PIN sales
-    - `Stale PIN in ias`: The document is in iasWorld, but iasWorld has a PIN
-      that MyDec doesn't. One row for every PIN on the document, with a `PIN
+    - `Stale PIN in ias`: The declaration is in iasWorld, but iasWorld has a PIN
+      that MyDec doesn't. One row for every PIN in the declaration, with a `PIN
       Status` of `ias only` (check whether the PIN should be deleted from the
       sale in iasWorld; this is the only status that requires review),
       `MyDec only` (a new PIN that will be uploaded; for reference only), or
-      `MyDec and ias` (for reference only). Documents that only have new PINs
+      `MyDec and ias` (for reference only). Declarations that only have new PINs
       are uploaded without being listed
 
 The script also prints the summary and truncation tables to the console, along
