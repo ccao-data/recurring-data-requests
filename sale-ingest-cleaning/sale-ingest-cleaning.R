@@ -629,7 +629,7 @@ print(as.data.frame(truncation_report), row.names = FALSE)
 
 # Summarize the comparison to iasWorld, counting by document number. A doc can
 # be both changed and have a stale PIN, so these counts can overlap.
-if (!is.null(review)) {
+if (nrow(review) > 0) {
   review_summary_rows <- tibble(
     metric = c(
       "",
@@ -680,7 +680,7 @@ sheets <- list(
   summary = mutate(summary_rows, value = as.integer(value)),
   truncation = truncation_report
 )
-if (!is.null(review)) {
+if (nrow(review) > 0) {
   sheets$review <- review
 }
 comma_col <- c(summary = "value", truncation = "records_truncated")
@@ -718,7 +718,7 @@ writeData(
 setColWidths(wb, "summary", cols = 2, widths = 7)
 
 # Format the review sheet, if one exists
-if (!is.null(review) && nrow(review) > 0) {
+if (nrow(review) > 0) {
   # Use fixed widths for some columns so the sheet is consistent between runs
   setColWidths(
     wb, "review",
