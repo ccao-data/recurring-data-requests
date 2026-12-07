@@ -341,7 +341,7 @@ if (COMPARE_EXISTING_IAS_SALES) {
       )
     ) %>%
     arrange(doc_raw, issue_order, status_order, pin, changed_field) %>%
-    transmute(
+    select(
       `Doc. No.` = doc_raw,
       `Sale Date` = sale_date,
       `Recording Date` = recording_date,
